@@ -1,0 +1,15 @@
+# compiled files (spec: no object files in the submission)
+*.o
+tracker/tracker
+peer/peer
+peer1/
+peer2/
+peer3/
+
+# runtime data
+torrents/
+*.track
+*.tmp
+
+# OS junk
+.DS_Store
