@@ -19,6 +19,10 @@ int main(int argc, char **argv) {
     }
     printf("Loaded config. Tracker at %s:%d\n", cfg.tracker_ip, cfg.tracker_port);
 
+    char id[32];
+    snprintf(id, sizeof id, "peer-%d", cfg.listen_port);
+    p2p_set_id(id);
+    mkdir(cfg.shared_dir, 0755); 
     if (p2p_start_server(cfg.listen_port, cfg.shared_dir) != 0) {
         fprintf(stderr, "Cannot start listening thread\n");
         return 1;
