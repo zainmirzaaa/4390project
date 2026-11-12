@@ -1,4 +1,4 @@
-/* p2p_util.h - small socket/string helpers shared by the peer transfer module */
+/* p2putil.h - small socket/string helpers shared by the peer transfer module */
 #ifndef P2P_UTIL_H
 #define P2P_UTIL_H
 #include <string.h>
