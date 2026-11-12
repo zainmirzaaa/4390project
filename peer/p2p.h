@@ -8,10 +8,13 @@
  */
 #ifndef P2P_H
 #define P2P_H
- 
-#define CHUNK_SIZE   1024    /* spec: max bytes per GET request, enforced by the server */
-#define SEGMENT_SIZE 65536   /* unit of work a download thread claims at a time */
-#define MAX_PEERS    16
+
+//max bytes allowed per GET request
+#define CHUNK_SIZE 1024    
+
+#define SEGMENT_SIZE 65536 
+
+#define MAX_PEERS 16
  
 // Name printed in front of every log line
 void p2p_set_id(const char *id);
