@@ -93,6 +93,10 @@ int cmd_get(const char *name)
     }
     printf("Tracker file saved to %s\n", path);
     free(r);
+
+    if (p2p_download(path, cfg.shared_dir, cfg.my_ip, cfg.listen_port) != 0)
+        return -1;
+    remove(path); 
     return 0;
 }
 
