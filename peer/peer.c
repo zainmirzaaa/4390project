@@ -4,6 +4,7 @@
 #include "config.h"
 #include "commands.h"
 #include "p2p.h"
+#include <sys/stat.h>
 
 #define MAX_ARGS 10
 
