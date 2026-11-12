@@ -3,6 +3,7 @@
 #include <string.h>
 #include "config.h"
 #include "commands.h"
+#include "p2p.h"
 
 #define MAX_ARGS 10
 
@@ -17,6 +18,10 @@ int main(int argc, char **argv) {
     }
     printf("Loaded config. Tracker at %s:%d\n", cfg.tracker_ip, cfg.tracker_port);
 
+    if (p2p_start_server(cfg.listen_port, cfg.shared_dir) != 0) {
+        fprintf(stderr, "Cannot start listening thread\n");
+        return 1;
+    }
 
     char line[1024];
     char *args[MAX_ARGS];
