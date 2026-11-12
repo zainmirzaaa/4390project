@@ -30,7 +30,7 @@ void p2p_log(const char *fmt, ...) {
 
 typedef struct { int fd; char ip[INET_ADDRSTRLEN]; } conn_t;
 
-/* One thread per connected peer. A peer may send many GET requests on one connection. */
+// One thread per connected peer. A peer may send many GET requests on one connection.
 static void *serve_connection(void *arg) {
     conn_t *c = arg;
     char line[512], last[256] = "";
