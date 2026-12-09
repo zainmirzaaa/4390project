@@ -1,7 +1,9 @@
 #include "common.h"
+#include <strings.h>
 #include "config.h"
 #include "md5util.h"
 #include "net.h"
+#include "p2p.h"
 #include "commands.h"
 
 void cmd_list(void)
@@ -34,7 +36,7 @@ int cmd_get(const char *name)
     else
         snprintf(trackname, sizeof trackname, "%s.track", name);
 
-    snprintf(msg, sizeof msg, "<GET %s >\n", trackname);   /* spec shows the space */
+    snprintf(msg, sizeof msg, "<GET %s >\n", trackname);
     printf("Requesting %s from tracker...\n", trackname);
 
     char *r; size_t n;
@@ -43,7 +45,7 @@ int cmd_get(const char *name)
     static const char BEGIN[] = "<REP GET BEGIN>\n";
     static const char ENDTAG[] = "<REP GET END ";
     if (strncmp(r, BEGIN, sizeof BEGIN - 1) != 0) {
-        printf("Tracker replied: %s", r);          
+        printf("Tracker replied: %s", r);
         free(r);
         return -1;
     }
@@ -55,14 +57,14 @@ int cmd_get(const char *name)
         return -1;
     }
 
-    char want[64] = {0};                             
+    char want[64] = {0};
     const char *m = end + sizeof ENDTAG - 1;
     size_t k = 0;
     while (m[k] && m[k] != '>' && !isspace((unsigned char)m[k]) && k < sizeof want - 1) {
         want[k] = m[k];
         k++;
     }
-    size_t body_len = (size_t)(end - body);          
+    size_t body_len = (size_t)(end - body);
     char got[33];
     if (strlen(want) != 32 || md5_buf((const unsigned char *)body, body_len, got) != 0) {
         fprintf(stderr, "Could not read/compute MD5 - %s not saved\n", trackname);
@@ -96,7 +98,7 @@ int cmd_get(const char *name)
 
     if (p2p_download(path, cfg.shared_dir, cfg.my_ip, cfg.listen_port) != 0)
         return -1;
-    remove(path); 
+    remove(path);
     return 0;
 }
 

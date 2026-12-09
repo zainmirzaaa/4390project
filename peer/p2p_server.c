@@ -1,9 +1,11 @@
-/* p2p_server.c - serves file chunks to other peers (the "server thread" of a peer) */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <strings.h>
-#include <stdarg.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -13,24 +15,10 @@
 #include "p2p_util.h"
 #include "p2p.h"
 
-static char my_id[64] = "peer";
 static char share_dir[256] = "shared";
-static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
-
-void p2p_set_id(const char *id) { snprintf(my_id, sizeof my_id, "%.60s", id); }
-
-void p2p_log(const char *fmt, ...) {
-    char buf[1024]; va_list ap;
-    int n = snprintf(buf, sizeof buf, "[%s] ", my_id);
-    va_start(ap, fmt); vsnprintf(buf + n, sizeof buf - (size_t)n, fmt, ap); va_end(ap);
-    pthread_mutex_lock(&log_lock);
-    printf("%s\n", buf); fflush(stdout);
-    pthread_mutex_unlock(&log_lock);
-}
 
 typedef struct { int fd; char ip[INET_ADDRSTRLEN]; } conn_t;
 
-// One thread per connected peer. A peer may send many GET requests on one connection.
 static void *serve_connection(void *arg) {
     conn_t *c = arg;
     char line[512], last[256] = "";
@@ -41,7 +29,6 @@ static void *serve_connection(void *arg) {
         strip_brackets(line);
         char name[256]; long start, len;
 
-        /* malformed request, or chunk larger than 1024 bytes -> <GET invalid> */
         if (strncasecmp(line, "GET ", 4) != 0 ||
             sscanf(line + 4, "%255s %ld %ld", name, &start, &len) != 3 ||
             len <= 0 || len > CHUNK_SIZE || start < 0) {
@@ -70,7 +57,7 @@ static void *serve_connection(void *arg) {
 }
 
 static void *accept_loop(void *arg) {
-    int s = (int)(long)arg;
+    int s = (int)(intptr_t)arg;
     for (;;) {
         struct sockaddr_in cli; socklen_t cl = sizeof cli;
         int fd = accept(s, (struct sockaddr *)&cli, &cl);
@@ -97,7 +84,7 @@ int p2p_start_server(int port, const char *shared_dir) {
     a.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(s, (struct sockaddr *)&a, sizeof a) < 0 || listen(s, 10) < 0) { close(s); return -1; }
     pthread_t th;
-    if (pthread_create(&th, NULL, accept_loop, (void *)(long)s) != 0) { close(s); return -1; }
+    if (pthread_create(&th, NULL, accept_loop, (void *)(intptr_t)s) != 0) { close(s); return -1; }
     pthread_detach(th);
     p2p_log("sharing '%s' on port %d", shared_dir, port);
     return 0;

@@ -1,14 +1,7 @@
-/* p2p_client.c - downloads a file from several peers at once.
- *
- * Strategy (from the project spec):
- *   1. split the file into segments
- *   2. segments are chosen sequentially
- *   3. the peer with the newest timestamp is contacted first
- *   4. one thread per peer, each requesting different segments in 1024-byte chunks
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -16,24 +9,24 @@
 #include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include "net.h"
 #include "p2p_util.h"
 #include "p2p.h"
 
 typedef struct { char ip[64]; int port; long start, end, ts; } peer_t;
 typedef struct { char name[256]; long size; peer_t peers[MAX_PEERS]; int npeers; } track_t;
 
-// tracker file parsing
 static int parse_track(const char *path, track_t *t, const char *my_ip, int my_port) {
     FILE *f = fopen(path, "r");
     if (!f) return -1;
     memset(t, 0, sizeof *t);
     char ln[512];
     while (fgets(ln, sizeof ln, f)) {
-        if (ln[0] == '#') continue;                              /* comments are ignored */
+        if (ln[0] == '#') continue;
         if (!strncmp(ln, "Filename:", 9))      sscanf(ln + 9, "%255s", t->name);
         else if (!strncmp(ln, "Filesize:", 9)) t->size = atol(ln + 9);
         else if (ln[0] >= '0' && ln[0] <= '9' && t->npeers < MAX_PEERS) {
-            peer_t p;                                            /* ip:port:start:end:timestamp */
+            peer_t p;
             if (sscanf(ln, "%63[^:]:%d:%ld:%ld:%ld", p.ip, &p.port, &p.start, &p.end, &p.ts) == 5 &&
                 !(strcmp(p.ip, my_ip) == 0 && p.port == my_port))
                 t->peers[t->npeers++] = p;
@@ -48,15 +41,28 @@ static int newest_first(const void *a, const void *b) {
     return (y > x) - (y < x);
 }
 
-/* ---------- state shared by the download threads of ONE download ---------- */
 typedef struct {
-    pthread_mutex_t lock;  // protects claimed[] and done[]
-    char *claimed, *done;  // one flag per segment
+    pthread_mutex_t lock;
+    char *claimed, *done;
     int   nseg;
     const track_t *t;
-    int   fd;    // output file
+    int   fd;
+    const char *my_ip;
+    int   my_port;
+    long  last_reported_end;
+    long  chunk_delay_us;
 } dl_t;
 typedef struct { peer_t p; dl_t *dl; int idx; } worker_t;
+
+static long read_chunk_delay_us(void) {
+    const char *env = getenv(P2P_CHUNK_DELAY_ENV);
+    if (!env || !*env) return 0;
+    char *end = NULL;
+    errno = 0;
+    long val = strtol(env, &end, 10);
+    if (errno != 0 || end == env || *end != '\0' || val <= 0) return 0;
+    return val;
+}
 
 static int connect_peer(const char *ip, int port) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
@@ -64,14 +70,13 @@ static int connect_peer(const char *ip, int port) {
     struct sockaddr_in a; memset(&a, 0, sizeof a);
     a.sin_family = AF_INET; a.sin_port = htons((unsigned short)port);
     if (inet_pton(AF_INET, ip, &a.sin_addr) != 1) { close(s); return -1; }
-    struct timeval tv = {10, 0};                 /* never hang on a dead peer */
+    struct timeval tv = {10, 0};
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     if (connect(s, (struct sockaddr *)&a, sizeof a) < 0) { close(s); return -1; }
     return s;
 }
 
-// Ask one peer for one chunk (max is 1024 bytes). 0 = ok, -1 = failure
 static int get_chunk(int s, const char *name, long off, long len, char *buf) {
     char req[400], hdr[128]; long n;
     snprintf(req, sizeof req, "<GET %s %ld %ld>\n", name, off, len);
@@ -91,29 +96,55 @@ static void *worker(void *arg) {
 
     for (;;) {
         int seg = -1; long st = 0, en = 0;
-        int first = (w->idx * d->nseg) / t->npeers; // threads start in different places
         pthread_mutex_lock(&d->lock);
-        for (int k = 0; k < d->nseg; k++) {
-            int i = (first + k) % d->nseg;
+        for (int i = 0; i < d->nseg; i++) {
             st = (long)i * SEGMENT_SIZE;
             en = st + SEGMENT_SIZE; if (en > t->size) en = t->size;
-            /* only take a segment this peer actually has */
+
             if (!d->claimed[i] && w->p.start <= st && w->p.end >= en) { seg = i; d->claimed[i] = 1; break; }
         }
         pthread_mutex_unlock(&d->lock);
-        if (seg < 0) break;  // nothing left for this peer
+        if (seg < 0) break;
 
         p2p_log("downloading %ld to %ld bytes of %s from %s:%d", st, en, t->name, w->p.ip, w->p.port);
         int ok = 1;
         for (long off = st; off < en && ok; off += CHUNK_SIZE) {
             long len = (en - off < CHUNK_SIZE) ? en - off : CHUNK_SIZE;
             if (get_chunk(s, t->name, off, len, buf) < 0 ||
-                pwrite(d->fd, buf, (size_t)len, off) != (ssize_t)len) ok = 0;
+                pwrite(d->fd, buf, (size_t)len, off) != (ssize_t)len) {
+                ok = 0;
+            } else if (d->chunk_delay_us > 0) {
+                usleep((useconds_t)d->chunk_delay_us);
+            }
         }
+        long report_end = 0;
         pthread_mutex_lock(&d->lock);
-        if (ok) d->done[seg] = 1; else d->claimed[seg] = 0;   /* give a failed segment back */
+        if (ok) {
+            d->done[seg] = 1;
+            int i = 0;
+            while (i < d->nseg && d->done[i]) i++;
+            long contig_end = (long)i * SEGMENT_SIZE;
+            if (contig_end > t->size) contig_end = t->size;
+            if (contig_end > d->last_reported_end) {
+                d->last_reported_end = contig_end;
+                report_end = contig_end;
+            }
+        } else {
+            d->claimed[seg] = 0;
+        }
         pthread_mutex_unlock(&d->lock);
         if (!ok) { p2p_log("lost peer %s:%d mid-download", w->p.ip, w->p.port); break; }
+
+        if (report_end > 0 && d->my_ip && d->my_ip[0] != '\0' && d->my_port > 0) {
+            char umsg[512];
+            char *reply = NULL;
+            size_t rlen = 0;
+            snprintf(umsg, sizeof(umsg), "<updatetracker %s 0 %ld %s %d>\n",
+                     t->name, report_end, d->my_ip, d->my_port);
+            if (tracker_request(umsg, &reply, &rlen) == 0) {
+                free(reply);
+            }
+        }
     }
     close(s);
     return NULL;
@@ -144,9 +175,21 @@ int p2p_download(const char *track_path, const char *shared_dir, const char *my_
     d.claimed = calloc((size_t)d.nseg + 1, 1);
     d.done = calloc((size_t)d.nseg + 1, 1);
     d.t = &t; d.fd = fd;
+    d.my_ip = my_ip;
+    d.my_port = my_port;
+    d.last_reported_end = 0;
+    d.chunk_delay_us = read_chunk_delay_us();
     p2p_log("starting download of %s (%ld bytes) from %d peer(s)", t.name, t.size, t.npeers);
 
-    for (int pass = 0; pass < 3 && count_missing(&d) > 0; pass++) {   // if some peers dropped, retry
+    for (int pass = 0; pass < 10 && count_missing(&d) > 0; pass++) {
+        if (pass > 0) {
+            sleep(2);
+            track_t refreshed;
+            if (parse_track(track_path, &refreshed, my_ip, my_port) == 0 && refreshed.npeers > 0) {
+                qsort(refreshed.peers, (size_t)refreshed.npeers, sizeof(peer_t), newest_first);
+                t = refreshed;
+            }
+        }
         pthread_t th[MAX_PEERS]; worker_t w[MAX_PEERS];
         for (int i = 0; i < t.npeers; i++) {
             w[i].p = t.peers[i]; w[i].dl = &d; w[i].idx = i;
@@ -161,7 +204,6 @@ int p2p_download(const char *track_path, const char *shared_dir, const char *my_
     pthread_mutex_destroy(&d.lock);
     if (missing) { p2p_log("download of %s INCOMPLETE, %d segment(s) missing", t.name, missing); return -1; }
 
-    // final check, file on disk must be correct size
     FILE *f = fopen(out, "rb");
     long got = -1;
     if (f) { fseek(f, 0, SEEK_END); got = ftell(f); fclose(f); }

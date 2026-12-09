@@ -1,50 +1,44 @@
-#include <stdio.h>
-#include <string.h>
-#include <errno.h>
-#include <openssl/md5.h>
 #include "md5util.h"
 
+#if defined(__has_include)
+#if __has_include("md5.h")
+#include "md5.h"
+#else
+#include "../common/md5.h"
+#endif
+#else
+#include "../common/md5.h"
+#endif
+
+#include <errno.h>
+#include <sys/stat.h>
+
 int md5_buf(const unsigned char *data, size_t len, char *out_hex) {
-    unsigned char hash[MD5_DIGEST_LENGTH];
-    MD5(data, len, hash);
-    
-    for(int i = 0; i < MD5_DIGEST_LENGTH; i++) {
-        sprintf(out_hex + (i * 2), "%02x", hash[i]);
+    if (!out_hex || (!data && len > 0)) {
+        return -1;
     }
-    out_hex[32] = '\0';
+    md5_hex(data, len, out_hex);
     return 0;
 }
 
 int md5_file(const char *path, char *out_hex, long long *out_size) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-
-    MD5_CTX md5_ctx;
-    MD5_Init(&md5_ctx);
-    
-    unsigned char buf[4096];
-    size_t bytes;
-    long long total_size = 0;
-
-    while ((bytes = fread(buf, 1, sizeof(buf), f)) != 0) {
-        MD5_Update(&md5_ctx, buf, bytes);
-        total_size += bytes;
-    }
-
-    if (ferror(f)) {
-        fclose(f);
+    if (!path || !out_hex) {
         return -1;
     }
 
-    unsigned char hash[MD5_DIGEST_LENGTH];
-    MD5_Final(hash, &md5_ctx);
-    fclose(f);
-
-    for(int i = 0; i < MD5_DIGEST_LENGTH; i++) {
-        sprintf(out_hex + (i * 2), "%02x", hash[i]);
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return -1;
     }
-    out_hex[32] = '\0';
-    
-    if (out_size) *out_size = total_size;
+    if (!S_ISREG(st.st_mode)) {
+        errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+        return -1;
+    }
+    if (md5_file_hex(path, out_hex) != 0) {
+        return -1;
+    }
+    if (out_size) {
+        *out_size = (long long)st.st_size;
+    }
     return 0;
 }

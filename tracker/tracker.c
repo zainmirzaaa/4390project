@@ -1,27 +1,3 @@
-/*
- * tracker.c - CS 4390 P2P file sharing project: multithreaded tracker server
- *
- * The tracker keeps one "<filename>.track" file per shared file in its shared
- * directory (torrents/ by default) and answers four commands from peers:
- *
- *   REQ LIST                                                -> list of tracker files
- *   GET <filename>.track                                    -> contents of one tracker file
- *   createtracker <file> <size> <desc> <md5> <ip> <port>    -> create a tracker file
- *   updatetracker <file> <start> <end> <ip> <port>          -> add/refresh a peer entry
- *
- * Every accepted connection is handed to its own detached worker thread. The
- * worker reads exactly one request, sends the reply, closes the socket and exits.
- * A single mutex serializes access to the tracker files so two threads never
- * read/write the same file at the same time.
- *
- * Configuration is read from "sconfig" (or the path given as argv[1]):
- *   line 1: port the tracker listens on
- *   line 2: shared directory for tracker files (e.g. torrents)
- *   line 3 (optional): seconds without an update before a peer is considered dead (default 900)
- *
- * Usage: ./tracker [config_file]
- */
-
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -46,42 +22,31 @@
 
 #define DEFAULT_PORT      3490
 #define DEFAULT_DIR       "torrents"
-#define DEFAULT_TIMEOUT   900          /* 15 minutes, matches the peer's default update interval */
-#define MAX_REQUEST       4096         /* longest request line we accept */
+#define DEFAULT_TIMEOUT   900
+#define MAX_REQUEST       4096
 #define MAX_TOKENS        64
 #define MAX_NAME          256
-#define MAX_TRACKER_FILE  (1024 * 1024) /* refuse to load tracker files bigger than 1 MB */
-#define RECV_TIMEOUT_SEC  10           /* drop clients that connect and never send anything */
-
-/* ------------------------------------------------------------------------- */
-/* Global configuration and locks                                            */
-/* ------------------------------------------------------------------------- */
+#define MAX_TRACKER_FILE  (1024 * 1024)
+#define RECV_TIMEOUT_SEC  10
 
 static int  g_port = DEFAULT_PORT;
 static char g_dir[512] = DEFAULT_DIR;
 static long g_peer_timeout = DEFAULT_TIMEOUT;
 
-static pthread_mutex_t g_file_lock = PTHREAD_MUTEX_INITIALIZER; /* guards tracker files */
-static pthread_mutex_t g_log_lock  = PTHREAD_MUTEX_INITIALIZER; /* keeps log lines from mixing */
+static pthread_mutex_t g_file_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_log_lock  = PTHREAD_MUTEX_INITIALIZER;
 
-/* Info handed to each worker thread */
 typedef struct {
     int  fd;
     char ip[INET_ADDRSTRLEN];
 } client_t;
 
-/* Parsed header of a tracker file (used by LIST and updatetracker) */
 typedef struct {
     char name[MAX_NAME];
     long long size;
     char md5[33];
 } tracker_info_t;
 
-/* ------------------------------------------------------------------------- */
-/* Small helpers                                                             */
-/* ------------------------------------------------------------------------- */
-
-/* Print one timestamped event line to the screen. */
 static void log_event(const char *fmt, ...)
 {
     char ts[16];
@@ -101,7 +66,6 @@ static void log_event(const char *fmt, ...)
     pthread_mutex_unlock(&g_log_lock);
 }
 
-/* Remove leading and trailing whitespace in place. Returns s. */
 static char *trim(char *s)
 {
     char *start = s;
@@ -113,7 +77,6 @@ static char *trim(char *s)
     return s;
 }
 
-/* Strip the optional "<" ... ">" wrapper the spec puts around messages. */
 static void strip_brackets(char *s)
 {
     trim(s);
@@ -126,7 +89,6 @@ static void strip_brackets(char *s)
     trim(s);
 }
 
-/* Send the whole buffer, retrying on short writes. Returns 0 or -1. */
 static int send_all(int fd, const char *buf, size_t len)
 {
     while (len > 0) {
@@ -141,7 +103,6 @@ static int send_all(int fd, const char *buf, size_t len)
     return 0;
 }
 
-/* printf-style send. Returns 0 or -1. */
 static int send_fmt(int fd, const char *fmt, ...)
 {
     char buf[1024];
@@ -154,14 +115,6 @@ static int send_fmt(int fd, const char *fmt, ...)
     return send_all(fd, buf, (size_t)n);
 }
 
-/*
- * Read one request from the socket. A request ends at the first '\n'.
- * Because TCP is a byte stream, one recv() might return only part of the line,
- * so we keep reading until we see the newline. To also support clients that
- * forget the '\n', we stop if the client pauses for 500 ms after sending data,
- * or if it closes its side of the connection.
- * Returns the number of bytes read (0 = nothing received) or -1 on error.
- */
 static int read_request(int fd, char *buf, size_t size)
 {
     size_t used = 0;
@@ -172,26 +125,24 @@ static int read_request(int fd, char *buf, size_t size)
         ssize_t n = recv(fd, buf + used, size - 1 - used, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
-            if ((errno == EAGAIN || errno == EWOULDBLOCK) && used > 0) break; /* pause after data */
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && used > 0) break;
             return -1;
         }
-        if (n == 0) break; /* client closed its side */
+        if (n == 0) break;
         used += (size_t)n;
         buf[used] = '\0';
         if (memchr(buf, '\n', used)) break;
 
-        /* got data but no newline yet: wait a short time for the rest */
         struct timeval short_tv = { 0, 500000 };
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &short_tv, sizeof(short_tv));
     }
     buf[used] = '\0';
 
-    char *nl = strchr(buf, '\n'); /* only the first line is the request */
+    char *nl = strchr(buf, '\n');
     if (nl) *nl = '\0';
     return (int)used;
 }
 
-/* Split s on whitespace into tokens (modifies s). Returns the token count. */
 static int tokenize(char *s, char *tokens[], int max)
 {
     int count = 0;
@@ -203,7 +154,6 @@ static int tokenize(char *s, char *tokens[], int max)
     return count;
 }
 
-/* Non-negative integer check, e.g. file sizes and byte offsets. */
 static int parse_ll(const char *s, long long *out)
 {
     if (!s || !*s) return -1;
@@ -236,14 +186,10 @@ static int valid_md5(const char *s)
     return 1;
 }
 
-/*
- * File names come straight from the network, so reject anything that could
- * escape the shared directory (like "../../etc/passwd") or break the format.
- */
 static int valid_filename(const char *s)
 {
     size_t len = strlen(s);
-    if (len == 0 || len >= MAX_NAME - 7) return 0; /* leave room for ".track" */
+    if (len == 0 || len >= MAX_NAME - 7) return 0;
     if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return 0;
     for (const char *p = s; *p; p++) {
         if (*p == '/' || *p == '\\' || *p == ':' || iscntrl((unsigned char)*p)) return 0;
@@ -257,7 +203,6 @@ static int ends_with(const char *s, const char *suffix)
     return ls >= lx && strcmp(s + ls - lx, suffix) == 0;
 }
 
-/* Build "<dir>/<name>.track". Accepts names with or without ".track". */
 static void tracker_path(const char *name, char *out, size_t size)
 {
     if (ends_with(name, ".track"))
@@ -266,7 +211,6 @@ static void tracker_path(const char *name, char *out, size_t size)
         snprintf(out, size, "%s/%s.track", g_dir, name);
 }
 
-/* Read a whole file into a malloc'd buffer. Caller frees. Returns NULL on error. */
 static char *read_whole_file(const char *path, size_t *len_out)
 {
     FILE *fp = fopen(path, "rb");
@@ -290,7 +234,6 @@ static char *read_whole_file(const char *path, size_t *len_out)
     return buf;
 }
 
-/* Is this line part of the header/comments rather than a peer entry? */
 static int is_header_line(const char *line)
 {
     return line[0] == '\0' || line[0] == '#' ||
@@ -300,7 +243,6 @@ static int is_header_line(const char *line)
            strncasecmp(line, "MD5:", 4) == 0;
 }
 
-/* Pull Filename / Filesize / MD5 out of tracker file text. Returns 0 if all found. */
 static int parse_tracker_header(const char *text, tracker_info_t *info)
 {
     int have_name = 0, have_size = 0, have_md5 = 0;
@@ -326,7 +268,6 @@ static int parse_tracker_header(const char *text, tracker_info_t *info)
     return (have_name && have_size && have_md5) ? 0 : -1;
 }
 
-/* Growable string buffer for building new tracker file contents. */
 typedef struct {
     char *data;
     size_t len, cap;
@@ -354,7 +295,6 @@ static int sb_append(strbuf_t *sb, const char *fmt, ...)
     }
 }
 
-/* Write data to path safely: write a temp file, then rename over the original. */
 static int write_file_atomic(const char *path, const char *data, size_t len)
 {
     char tmp[1100];
@@ -373,19 +313,11 @@ static int write_file_atomic(const char *path, const char *data, size_t len)
     return 0;
 }
 
-/* ------------------------------------------------------------------------- */
-/* Command handlers                                                          */
-/* ------------------------------------------------------------------------- */
-
 static int compare_info(const void *a, const void *b)
 {
     return strcmp(((const tracker_info_t *)a)->name, ((const tracker_info_t *)b)->name);
 }
 
-/*
- * REQ LIST
- * Reply:  <REP LIST X>\n  <1 name size md5>\n ...  <REP LIST END>\n
- */
 static void handle_list(const client_t *c)
 {
     tracker_info_t *list = NULL;
@@ -424,7 +356,7 @@ static void handle_list(const client_t *c)
     }
     pthread_mutex_unlock(&g_file_lock);
 
-    qsort(list, (size_t)count, sizeof(*list), compare_info); /* stable, readable order */
+    qsort(list, (size_t)count, sizeof(*list), compare_info);
 
     int ok = send_fmt(c->fd, "<REP LIST %d>\n", count) == 0;
     for (int i = 0; ok && i < count; i++)
@@ -435,13 +367,6 @@ static void handle_list(const client_t *c)
     log_event("%s: REQ LIST -> sent %d tracker file(s)%s", c->ip, count, ok ? "" : " (send failed)");
 }
 
-/*
- * GET <filename>.track
- * Reply:  <REP GET BEGIN>\n <tracker file content> <REP GET END md5>\n
- * The md5 is computed over the exact tracker file bytes that were sent, so
- * the peer can verify it received the file intact.
- * If the file does not exist we reply <GET invalid>\n (spec leaves this open).
- */
 static void handle_get(const client_t *c, char *tokens[], int ntok)
 {
     if (ntok != 2 || !valid_filename(tokens[1])) {
@@ -476,13 +401,6 @@ static void handle_get(const client_t *c, char *tokens[], int ntok)
     log_event("%s: GET %s -> %s", c->ip, tokens[1], ok ? "sent" : "send failed");
 }
 
-/*
- * createtracker <filename> <filesize> <description> <md5> <ip> <port>
- * Reply: <createtracker succ|fail|ferr>\n
- *
- * Description is optional. If a user types a description with spaces during
- * manual testing, the extra words are joined with '_' so the format still holds.
- */
 static void handle_createtracker(const client_t *c, char *tokens[], int ntok)
 {
     if (ntok < 6) {
@@ -520,7 +438,7 @@ static void handle_createtracker(const client_t *c, char *tokens[], int ntok)
                 sb_append(&sb, "Description: %s\n", desc) == 0 &&
                 sb_append(&sb, "MD5: %s\n", md5) == 0 &&
                 sb_append(&sb, "#list of peers follows next\n") == 0 &&
-                /* the creator is a seed, so it has the whole file: bytes 0..filesize */
+
                 sb_append(&sb, "%s:%s:0:%lld:%ld\n", ip, port, size, (long)time(NULL)) == 0;
     if (!built) {
         free(sb.data);
@@ -531,7 +449,7 @@ static void handle_createtracker(const client_t *c, char *tokens[], int ntok)
 
     const char *result;
     pthread_mutex_lock(&g_file_lock);
-    /* O_EXCL makes "check if exists" and "create" a single atomic step */
+
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (fd < 0) {
         result = (errno == EEXIST) ? "ferr" : "fail";
@@ -552,14 +470,6 @@ static void handle_createtracker(const client_t *c, char *tokens[], int ntok)
               c->ip, fname, size, desc[0] ? desc : "(no description)", md5, ip, port, result);
 }
 
-/*
- * updatetracker <filename> <start_byte> <end_byte> <ip> <port>
- * Reply: <updatetracker filename ferr|succ|fail>\n
- *
- * Adds the peer if it is new, refreshes its byte range and timestamp if it is
- * already listed, and removes any peer whose last update is older than the
- * configured timeout (a "dead" peer).
- */
 static void handle_updatetracker(const client_t *c, char *tokens[], int ntok)
 {
     const char *fname = ntok >= 2 ? tokens[1] : "";
@@ -614,22 +524,21 @@ static void handle_updatetracker(const client_t *c, char *tokens[], int ntok)
             continue;
         }
 
-        /* peer line: ip:port:start:end:timestamp */
         char p_ip[64];
         long p_port;
         long long p_start, p_end;
         long p_ts;
         if (sscanf(line, "%63[^:]:%ld:%lld:%lld:%ld", p_ip, &p_port, &p_start, &p_end, &p_ts) != 5) {
-            ok = sb_append(&sb, "%s\n", line) == 0; /* keep unknown lines untouched */
+            ok = sb_append(&sb, "%s\n", line) == 0;
             continue;
         }
 
         if (strcmp(p_ip, ip) == 0 && p_port == port) {
-            /* existing peer: refresh its range and timestamp */
+
             ok = sb_append(&sb, "%s:%ld:%lld:%lld:%ld\n", ip, port, start, end, now) == 0;
             found = 1;
         } else if (now - p_ts > g_peer_timeout) {
-            /* dead peer: hasn't updated within the timeout, drop it */
+
             removed++;
             log_event("Removed dead peer %s:%ld from %s (last update %lds ago)",
                       p_ip, p_port, fname, now - p_ts);
@@ -653,11 +562,6 @@ static void handle_updatetracker(const client_t *c, char *tokens[], int ntok)
               removed ? ", removed dead peers" : "");
 }
 
-/* ------------------------------------------------------------------------- */
-/* Worker thread and server setup                                            */
-/* ------------------------------------------------------------------------- */
-
-/* Each connection gets one of these threads: read one request, reply, close. */
 static void *peer_handler(void *arg)
 {
     client_t *c = (client_t *)arg;
@@ -677,11 +581,11 @@ static void *peer_handler(void *arg)
     int ntok = tokenize(request, tokens, MAX_TOKENS);
 
     if (ntok == 0) {
-        /* empty line: nothing to do */
+
     } else if (strcasecmp(tokens[0], "REQ") == 0 && ntok == 2 && strcasecmp(tokens[1], "LIST") == 0) {
         handle_list(c);
     } else if (strcasecmp(tokens[0], "LIST") == 0 && ntok == 1) {
-        handle_list(c); /* accept bare "LIST" too, for manual testing */
+        handle_list(c);
     } else if (strcasecmp(tokens[0], "GET") == 0) {
         handle_get(c, tokens, ntok);
     } else if (strcasecmp(tokens[0], "createtracker") == 0) {
@@ -693,12 +597,11 @@ static void *peer_handler(void *arg)
         log_event("%s: unknown command '%s'", c->ip, tokens[0]);
     }
 
-    close(c->fd); /* spec: close as soon as the reply is sent */
+    close(c->fd);
     free(c);
     return NULL;
 }
 
-/* Read sconfig. Missing file or lines fall back to defaults. */
 static void load_config(const char *path)
 {
     FILE *fp = fopen(path, "r");
@@ -711,7 +614,7 @@ static void load_config(const char *path)
     int lineno = 0;
     while (fgets(line, sizeof(line), fp)) {
         trim(line);
-        if (line[0] == '\0' || line[0] == '#') continue; /* allow blank lines and comments */
+        if (line[0] == '\0' || line[0] == '#') continue;
         lineno++;
         if (lineno == 1) {
             long long p;
@@ -732,10 +635,9 @@ int main(int argc, char *argv[])
 {
     const char *config_path = argc > 1 ? argv[1] : "sconfig";
 
-    signal(SIGPIPE, SIG_IGN); /* a peer hanging up mid-reply must not kill the server */
+    signal(SIGPIPE, SIG_IGN);
     load_config(config_path);
 
-    /* make sure the shared directory exists */
     if (mkdir(g_dir, 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "Cannot create shared directory '%s': %s\n", g_dir, strerror(errno));
         return 1;
@@ -747,7 +649,6 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    /* lets us restart the tracker right away without "Address already in use" */
     int yes = 1;
     setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
@@ -755,7 +656,7 @@ int main(int argc, char *argv[])
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)g_port);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY); /* listen on every interface */
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         fprintf(stderr, "bind failed on port %d: %s\n", g_port, strerror(errno));
@@ -777,7 +678,7 @@ int main(int argc, char *argv[])
         int fd = accept(listen_fd, (struct sockaddr *)&peer_addr, &peer_len);
         if (fd < 0) {
             if (errno != EINTR) log_event("accept failed: %s", strerror(errno));
-            continue; /* one failed accept should not stop the server */
+            continue;
         }
 
         client_t *c = malloc(sizeof(*c));
@@ -789,7 +690,6 @@ int main(int argc, char *argv[])
         c->fd = fd;
         inet_ntop(AF_INET, &peer_addr.sin_addr, c->ip, sizeof(c->ip));
 
-        /* hand the connection to a new worker thread right away */
         pthread_t tid;
         if (pthread_create(&tid, NULL, peer_handler, c) != 0) {
             log_event("Cannot create worker thread for %s", c->ip);
@@ -797,7 +697,7 @@ int main(int argc, char *argv[])
             free(c);
             continue;
         }
-        pthread_detach(tid); /* thread cleans itself up when done */
+        pthread_detach(tid);
     }
 
     close(listen_fd);

@@ -1,12 +1,8 @@
-/*
- * md5.c - self-contained MD5 (RFC 1321). See md5.h for sources.
- */
 #include "md5.h"
 
 #include <stdio.h>
 #include <string.h>
 
-/* Per-round left-rotate amounts */
 static const uint32_t S[64] = {
     7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
     5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
@@ -14,7 +10,6 @@ static const uint32_t S[64] = {
     6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
 };
 
-/* K[i] = floor(abs(sin(i + 1)) * 2^32) */
 static const uint32_t K[64] = {
     0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a,
     0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
@@ -31,11 +26,10 @@ static const uint32_t K[64] = {
 
 #define ROTL(x, c) (((x) << (c)) | ((x) >> (32 - (c))))
 
-/* Process one 64-byte block. */
 static void md5_block(md5_ctx *ctx, const uint8_t block[64])
 {
     uint32_t M[16];
-    for (int i = 0; i < 16; i++) { /* MD5 reads words little-endian */
+    for (int i = 0; i < 16; i++) {
         M[i] = (uint32_t)block[i * 4] |
                ((uint32_t)block[i * 4 + 1] << 8) |
                ((uint32_t)block[i * 4 + 2] << 16) |
@@ -99,13 +93,11 @@ void md5_final(md5_ctx *ctx, uint8_t digest[16])
 {
     uint64_t bit_len = ctx->total_len * 8;
 
-    /* Padding: a single 1 bit, then zeros until 56 bytes mod 64 */
     uint8_t pad = 0x80;
     md5_update(ctx, &pad, 1);
     uint8_t zero = 0;
     while (ctx->buf_len != 56) md5_update(ctx, &zero, 1);
 
-    /* Original length in bits, little-endian */
     uint8_t len_bytes[8];
     for (int i = 0; i < 8; i++) len_bytes[i] = (uint8_t)(bit_len >> (8 * i));
     md5_update(ctx, len_bytes, 8);
