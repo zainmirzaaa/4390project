@@ -1,3 +1,4 @@
+/* p2p.h - peer-to-peer transfer module: chunk server (p2p_server.c) and multi-peer downloader (p2p_client.c) */
 #ifndef P2P_H
 #define P2P_H
 
@@ -5,7 +6,11 @@
 
 #define SEGMENT_SIZE 65536
 
-#define MAX_PEERS 16
+#define MAX_PEERS 32
+
+/* Peers start downloading at (listen_port % SPREAD_SLOTS) / SPREAD_SLOTS of the file,
+ * so different peers hold different parts early on. */
+#define SPREAD_SLOTS 6
 
 #define P2P_CHUNK_DELAY_ENV "P2P_CHUNK_DELAY_US"
 

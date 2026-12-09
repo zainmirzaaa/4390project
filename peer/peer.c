@@ -319,6 +319,20 @@ static void *periodic_updater_thread(void *arg) {
     return NULL;
 }
 
+/* One file from the tracker's LIST reply */
+typedef struct { char name[256]; long long size; char md5[64]; } listed_t;
+
+/* qsort comparator: smaller files first. */
+static int smallest_first(const void *a, const void *b) {
+    long long x = ((const listed_t *)a)->size, y = ((const listed_t *)b)->size;
+    return (x > y) - (x < y);
+}
+
+/*
+ * Auto mode: ask the tracker for the file list (LIST), then GET every file we
+ * don't have yet and download it. Smaller files go first so a quick file is
+ * never stuck waiting behind a big one.
+ */
 static void auto_discover_and_download(void) {
     char *reply = NULL;
     size_t rlen = 0;
@@ -327,42 +341,47 @@ static void auto_discover_and_download(void) {
         return;
     }
 
+    listed_t files[64];
+    int nfiles = 0;
     char *save = NULL;
     for (char *line = strtok_r(reply, "\r\n", &save);
-         line && g_running;
+         line && nfiles < 64;
          line = strtok_r(NULL, "\r\n", &save)) {
-        if (line[0] != '<') continue;
-        if (strncmp(line, "<REP LIST", 9) == 0) continue;
-
+        if (line[0] != '<' || strncmp(line, "<REP LIST", 9) == 0) continue;
         int idx = 0;
-        char fname[256], fmd5[64];
-        long long fsize = -1;
-        if (sscanf(line, "<%d %255s %lld %63[^>]>", &idx, fname, &fsize, fmd5) != 4) {
-            continue;
+        listed_t *f = &files[nfiles];
+        if (sscanf(line, "<%d %255s %lld %63[^>]>", &idx, f->name, &f->size, f->md5) == 4 &&
+            safe_name(f->name)) {
+            nfiles++;
         }
-        if (!safe_name(fname)) continue;
-        if (file_is_complete_in_shared(fname, fsize, fmd5)) continue;
+    }
+    free(reply);
+    qsort(files, (size_t)nfiles, sizeof(listed_t), smallest_first);
 
-        p2p_log("Get %s", fname);
+    for (int i = 0; i < nfiles && g_running; i++) {
+        listed_t *f = &files[i];
+        if (file_is_complete_in_shared(f->name, f->size, f->md5)) continue;
+
+        p2p_log("Get %s", f->name);
         char tpath[512];
-        if (fetch_and_cache_track(fname, tpath, sizeof(tpath)) != 0) {
+        if (fetch_and_cache_track(f->name, tpath, sizeof(tpath)) != 0) {
             continue;
         }
 
         if (p2p_download(tpath, cfg.shared_dir, cfg.my_ip, cfg.listen_port) == 0) {
+            /* verify the whole file against the MD5 from the tracker */
             char spath[512], got_md5[33];
             long long got_sz = -1;
-            if (shared_path(fname, spath, sizeof(spath)) == 0 &&
+            if (shared_path(f->name, spath, sizeof(spath)) == 0 &&
                 md5_file(spath, got_md5, &got_sz) == 0 &&
-                strcasecmp(got_md5, fmd5) == 0) {
-                unlink(tpath);
+                strcasecmp(got_md5, f->md5) == 0) {
+                p2p_log("%s verified (MD5 %s)", f->name, got_md5);
+                unlink(tpath);   /* spec: delete the cached tracker file once the download is complete */
             } else {
-                p2p_log("MD5 verification failed for %s", fname);
+                p2p_log("MD5 verification failed for %s", f->name);
             }
         }
     }
-
-    free(reply);
 }
 
 static int run_manual_command(int argc, char **argv, int start_idx) {
@@ -417,7 +436,8 @@ static void run_interactive_repl(void) {
         }
         if (nt == 0) continue;
 
-        if (strcmp(args[0], "LIST") == 0) {
+        if (strcmp(args[0], "LIST") == 0 ||
+            (strcmp(args[0], "REQ") == 0 && nt >= 2 && strcmp(args[1], "LIST") == 0)) {
             cmd_list();
         } else if (strcmp(args[0], "GET") == 0) {
             if (nt < 2) printf("Usage: GET <filename>\n");
