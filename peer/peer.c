@@ -436,7 +436,8 @@ static void run_interactive_repl(void) {
         }
         if (nt == 0) continue;
 
-        if (strcmp(args[0], "LIST") == 0) {
+        if (strcmp(args[0], "LIST") == 0 ||
+            (strcmp(args[0], "REQ") == 0 && nt >= 2 && strcmp(args[1], "LIST") == 0)) {
             cmd_list();
         } else if (strcmp(args[0], "GET") == 0) {
             if (nt < 2) printf("Usage: GET <filename>\n");
